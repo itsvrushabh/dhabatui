@@ -270,25 +270,57 @@ pub fn format_paise_u64(paise: u64) -> String {
     format!("₹{}.{:02}", rupees, fraction)
 }
 
+/// Returns a prefix of `s` containing at most `max_chars` Unicode scalar values.
+/// Never slices inside a multi-byte UTF-8 character.
+pub fn truncate_chars(s: &str, max_chars: usize) -> &str {
+    match s.char_indices().nth(max_chars) {
+        Some((byte_idx, _)) => &s[..byte_idx],
+        None => s,
+    }
+}
+
 /// Parses an input string representing Rupees (e.g. "140", "140.50", "₹180.00")
 /// into integer paise.
 pub fn parse_rupees_to_paise(input: &str) -> Result<u32, String> {
-    let cleaned = input
-        .trim()
-        .trim_start_matches('₹')
-        .trim_start_matches("Rs")
-        .trim_start_matches("rs")
-        .trim_start_matches("RS")
-        .trim();
+    let mut cleaned = input.trim();
+    loop {
+        let next = cleaned
+            .trim_start_matches('₹')
+            .trim_start_matches("Rs.")
+            .trim_start_matches("rs.")
+            .trim_start_matches("RS.")
+            .trim_start_matches("Rs")
+            .trim_start_matches("rs")
+            .trim_start_matches("RS")
+            .trim();
+        if next.len() == cleaned.len() {
+            break;
+        }
+        cleaned = next;
+    }
 
     if cleaned.is_empty() {
         return Err("Price cannot be empty".to_string());
     }
 
     if let Some((rupee_str, paise_str)) = cleaned.split_once('.') {
-        let rupees: u32 = rupee_str
-            .parse()
-            .map_err(|_| format!("Invalid rupee amount: '{rupee_str}'"))?;
+        if rupee_str.is_empty() && paise_str.is_empty() {
+            return Err("Price cannot be empty".to_string());
+        }
+        if !rupee_str.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(format!("Invalid rupee amount: '{rupee_str}'"));
+        }
+        if !paise_str.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(format!("Invalid paise decimal: '{paise_str}'"));
+        }
+
+        let rupees: u32 = if rupee_str.is_empty() {
+            0
+        } else {
+            rupee_str
+                .parse()
+                .map_err(|_| format!("Invalid rupee amount: '{rupee_str}'"))?
+        };
 
         let paise_fraction: u32 = match paise_str.len() {
             0 => 0,
@@ -302,10 +334,9 @@ pub fn parse_rupees_to_paise(input: &str) -> Result<u32, String> {
                 .parse()
                 .map_err(|_| format!("Invalid paise decimal: '{paise_str}'"))?,
             _ => {
-                let two_digits = &paise_str[..2];
-                two_digits
-                    .parse()
-                    .map_err(|_| format!("Invalid paise decimal: '{paise_str}'"))?
+                return Err(format!(
+                    "Paise supports at most 2 decimal digits: '{paise_str}'"
+                ));
             }
         };
 
@@ -314,6 +345,9 @@ pub fn parse_rupees_to_paise(input: &str) -> Result<u32, String> {
             .and_then(|r| r.checked_add(paise_fraction))
             .ok_or_else(|| "Price value overflowed".to_string())
     } else {
+        if !cleaned.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(format!("Invalid rupee number: '{cleaned}'"));
+        }
         let rupees: u32 = cleaned
             .parse()
             .map_err(|_| format!("Invalid rupee number: '{cleaned}'"))?;
@@ -342,8 +376,30 @@ mod tests {
         assert_eq!(parse_rupees_to_paise("130.5").unwrap(), 13050);
         assert_eq!(parse_rupees_to_paise("₹210.75").unwrap(), 21075);
         assert_eq!(parse_rupees_to_paise("Rs 50").unwrap(), 5000);
+        assert_eq!(parse_rupees_to_paise("Rs. 75.5").unwrap(), 7550);
+        assert_eq!(parse_rupees_to_paise(".50").unwrap(), 50);
         assert!(parse_rupees_to_paise("-10").is_err());
+        assert!(parse_rupees_to_paise("+10").is_err());
+        assert!(parse_rupees_to_paise("10.+5").is_err());
+        assert!(parse_rupees_to_paise("10.₹").is_err());
+        assert!(parse_rupees_to_paise("10.50abc").is_err());
+        assert!(parse_rupees_to_paise("10.999").is_err());
+        assert!(parse_rupees_to_paise(".").is_err());
         assert!(parse_rupees_to_paise("abc").is_err());
+    }
+
+    #[test]
+    fn test_truncate_chars_utf8_safe() {
+        let hindi = "स्पेशल मटन हांडी तड़का मसाला";
+        let truncated = truncate_chars(hindi, 10);
+        assert_eq!(truncated.chars().count(), 10);
+        assert!(hindi.starts_with(truncated));
+
+        let mixed = "1/2kg ₹Special🍲Dish With Long Name";
+        for limit in [0, 1, 7, 15, 22, 26, 30, 100] {
+            let s = truncate_chars(mixed, limit);
+            assert!(s.chars().count() <= limit);
+        }
     }
 
     #[test]

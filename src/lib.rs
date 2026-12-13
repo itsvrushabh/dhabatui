@@ -92,7 +92,7 @@ fn run_app<B: ratatui::backend::Backend>(
                 match app.input_mode {
                     InputMode::Normal => match key.code {
                         KeyCode::Char('q') | KeyCode::Esc => {
-                            app.should_quit = true;
+                            app.request_quit();
                         }
                         KeyCode::Char('t') | KeyCode::Char('T') => {
                             app.next_table();
@@ -319,6 +319,20 @@ fn run_app<B: ratatui::backend::Backend>(
                         }
                         KeyCode::Enter => {
                             app.commit_custom_price();
+                        }
+                        _ => {}
+                    },
+
+                    InputMode::ConfirmQuit => match key.code {
+                        KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => {
+                            app.confirm_quit();
+                        }
+                        KeyCode::Char('n')
+                        | KeyCode::Char('N')
+                        | KeyCode::Char('q')
+                        | KeyCode::Char('Q')
+                        | KeyCode::Esc => {
+                            app.cancel_quit();
                         }
                         _ => {}
                     },
