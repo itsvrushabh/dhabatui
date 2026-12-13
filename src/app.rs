@@ -26,6 +26,7 @@ pub enum InputMode {
     EditingPrice,
     AddingCustomName,
     AddingCustomPrice,
+    ConfirmQuit,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -86,6 +87,25 @@ impl App {
             }
         }
         tables.push(TableOrder::new("Parcel", "Parcel / Takeaway"));
+
+        if let Ok(saved_tables) = db.load_active_tables() {
+            for saved in saved_tables {
+                if let Some(existing) = tables.iter_mut().find(|t| t.id == saved.id) {
+                    existing.status = saved.status;
+                    existing.items = saved.items;
+                    existing.opened_at = saved.opened_at;
+                } else if !saved.items.is_empty() {
+                    let insert_idx = tables.len().saturating_sub(1);
+                    tables.insert(insert_idx, saved);
+                }
+            }
+        }
+
+        if let Some(first) = tables.first() {
+            if !first.items.is_empty() {
+                cart_state.select(Some(0));
+            }
+        }
 
         let recent_bills = db.get_recent_bills(10).unwrap_or_default();
 
@@ -148,6 +168,41 @@ impl App {
                 *lock = data;
             }
         }
+    }
+
+    fn persist_active_table(&self) {
+        if let Some(table) = self.tables.get(self.active_table_idx) {
+            if let Err(err) = self.db.save_active_table(table) {
+                tracing::error!(table_id = %table.id, %err, "Failed to persist active table order");
+            }
+        }
+    }
+
+    pub fn has_active_orders(&self) -> bool {
+        self.tables.iter().any(|t| !t.items.is_empty())
+    }
+
+    pub fn request_quit(&mut self) {
+        if self.has_active_orders() {
+            self.input_mode = InputMode::ConfirmQuit;
+        } else {
+            self.should_quit = true;
+        }
+    }
+
+    pub fn confirm_quit(&mut self) {
+        for table in &self.tables {
+            if !table.items.is_empty() {
+                if let Err(err) = self.db.save_active_table(table) {
+                    tracing::error!(table_id = %table.id, %err, "Failed to persist active table before exit");
+                }
+            }
+        }
+        self.should_quit = true;
+    }
+
+    pub fn cancel_quit(&mut self) {
+        self.input_mode = InputMode::Normal;
     }
 
     pub fn active_table(&self) -> &TableOrder {
@@ -227,6 +282,7 @@ impl App {
             format!("{label} status set to {new_status}"),
             ToastType::Success,
         );
+        self.persist_active_table();
         self.sync_web_dashboard();
     }
 
@@ -463,6 +519,7 @@ impl App {
             );
         }
 
+        self.persist_active_table();
         self.sync_web_dashboard();
     }
 
@@ -478,6 +535,7 @@ impl App {
                     format!("Qty increased for '{name}' to {qty}"),
                     ToastType::Success,
                 );
+                self.persist_active_table();
                 self.sync_web_dashboard();
             }
         }
@@ -513,6 +571,7 @@ impl App {
                         ToastType::Info,
                     );
                 }
+                self.persist_active_table();
                 self.sync_web_dashboard();
             }
         }
@@ -535,6 +594,7 @@ impl App {
                     self.cart_state.select(Some(remaining_len - 1));
                 }
                 self.set_toast(format!("Deleted '{}'", removed.name), ToastType::Info);
+                self.persist_active_table();
                 self.sync_web_dashboard();
             }
         }
@@ -551,6 +611,7 @@ impl App {
             self.cart_state.select(None);
             self.active_pane = ActivePane::Menu;
             self.set_toast("Table order cleared", ToastType::Info);
+            self.persist_active_table();
             self.sync_web_dashboard();
         }
     }
@@ -588,6 +649,7 @@ impl App {
                 }
                 self.input_buffer.clear();
                 self.input_mode = InputMode::Normal;
+                self.persist_active_table();
                 self.sync_web_dashboard();
             }
             Err(err) => {
@@ -634,6 +696,7 @@ impl App {
                 );
                 self.input_buffer.clear();
                 self.input_mode = InputMode::Normal;
+                self.persist_active_table();
                 self.sync_web_dashboard();
             }
             Err(err) => {
@@ -1028,5 +1091,55 @@ mod tests {
         assert_eq!(bill.summary.cgst_paise, 0);
         assert_eq!(bill.summary.sgst_paise, 0);
         assert_eq!(bill.summary.total_paise, bill.summary.subtotal_paise);
+    }
+
+    #[test]
+    fn test_quit_confirmation_and_active_order_persistence() {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("persist_test.redb");
+
+        let mut cfg = AppConfig::default();
+        cfg.web.enabled = false;
+
+        {
+            let db = Database::open(&db_path).unwrap();
+            let mut app = App::with_config(db, cfg.clone()).unwrap();
+
+            // Idle quit proceeds immediately
+            app.request_quit();
+            assert!(app.should_quit);
+            app.should_quit = false;
+
+            // Active order triggers ConfirmQuit
+            assert!(app.add_item_by_code("101"));
+            app.request_quit();
+            assert!(!app.should_quit);
+            assert_eq!(app.input_mode, InputMode::ConfirmQuit);
+
+            app.cancel_quit();
+            assert_eq!(app.input_mode, InputMode::Normal);
+
+            app.request_quit();
+            app.confirm_quit();
+            assert!(app.should_quit);
+        }
+
+        // Reopen DB and verify active order is restored, then cleared on settle
+        {
+            let db = Database::open(&db_path).unwrap();
+            let mut app = App::with_config(db, cfg.clone()).unwrap();
+            assert_eq!(app.active_table().items.len(), 1);
+            assert_eq!(app.active_table().items[0].code, "101");
+            assert_eq!(app.active_table().status, TableStatus::Ordering);
+
+            let _ = app.settle_and_print(PaymentMethod::Cash).unwrap().unwrap();
+            assert!(app.active_table().items.is_empty());
+        }
+
+        // Reopen again after settle: table must stay vacant
+        let db = Database::open(&db_path).unwrap();
+        let app = App::with_config(db, cfg).unwrap();
+        assert!(app.active_table().items.is_empty());
+        assert_eq!(app.active_table().status, TableStatus::Vacant);
     }
 }

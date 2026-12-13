@@ -1,6 +1,6 @@
 use crate::models::{
-    format_paise, format_paise_u64, BillRecord, BillSummary, CartItem, DailyReport, MenuItem,
-    PaymentMethod,
+    format_paise, format_paise_u64, truncate_chars, BillRecord, BillSummary, CartItem, DailyReport,
+    MenuItem, PaymentMethod, TableOrder, TableStatus,
 };
 use chrono::Local;
 use redb::{
@@ -12,11 +12,53 @@ use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
 use thiserror::Error;
 
 pub const MENU_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("menu_items");
 pub const BILLS_TABLE: TableDefinition<u64, &[u8]> = TableDefinition::new("bills");
 pub const META_TABLE: TableDefinition<&str, u64> = TableDefinition::new("metadata");
+pub const ACTIVE_TABLES_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("active_tables");
+
+struct TempFileGuard(Option<PathBuf>);
+
+impl TempFileGuard {
+    fn new(path: PathBuf) -> Self {
+        Self(Some(path))
+    }
+
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.0.take() {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
+fn unique_suffix() -> String {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    format!("{}.{}", std::process::id(), nanos)
+}
+
+fn append_suffix(path: &Path, suffix: &str) -> PathBuf {
+    let mut os = path.as_os_str().to_os_string();
+    os.push(suffix);
+    PathBuf::from(os)
+}
+
+fn copy_and_sync(src: &Path, dst: &Path) -> Result<(), std::io::Error> {
+    fs::copy(src, dst)?;
+    let file = File::open(dst)?;
+    file.sync_all()
+}
 
 #[derive(Error, Debug)]
 pub enum DbError {
@@ -86,13 +128,15 @@ impl Database {
     /// Opens or creates the redb database at the specified path.
     pub fn open<P: AsRef<Path>>(path: P) -> Result<Self, DbError> {
         let path_ref = path.as_ref();
-        let base_dir = path_ref
-            .parent()
-            .unwrap_or_else(|| Path::new("."))
-            .to_path_buf();
+        let base_dir = match path_ref.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
+            _ => PathBuf::from("."),
+        };
 
         if let Some(parent) = path_ref.parent() {
-            fs::create_dir_all(parent)?;
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)?;
+            }
         }
 
         let db = if path_ref.exists() {
@@ -132,22 +176,36 @@ impl Database {
     /// - `bills`: all historical settled invoices
     /// - `metadata`: the sequential bill numbering counter (`next_bill_id`)
     ///
-    /// The original v2 file is safely archived as `<path>.v2.bak` before replacement.
+    /// A verified copy is written to `<path>.v2.bak` (preserving any prior backup)
+    /// before reading, and the active path is replaced atomically in one rename.
     pub fn migrate_v2_to_v4<P: AsRef<Path>>(path: P) -> Result<(), DbError> {
         let path_ref = path.as_ref();
+        let suffix = unique_suffix();
 
-        let backup_path = {
-            let mut p = path_ref.as_os_str().to_os_string();
-            p.push(".v2.bak");
-            PathBuf::from(p)
-        };
-        let staging_path = {
-            let mut p = path_ref.as_os_str().to_os_string();
-            p.push(".migrating");
-            PathBuf::from(p)
+        let primary_backup_path = append_suffix(path_ref, ".v2.bak");
+        let backup_target = if primary_backup_path.exists() {
+            append_suffix(path_ref, &format!(".v2.bak.{suffix}"))
+        } else {
+            primary_backup_path
         };
 
-        // Step 1: Open the legacy v2 database in read-only mode and extract all data
+        // Step 1: Create a durable backup copy before opening the legacy database,
+        // so the original file is never mutated in place before a backup exists.
+        let backup_tmp_path = append_suffix(path_ref, &format!(".v2.bak.tmp.{suffix}"));
+        let mut backup_tmp_guard = TempFileGuard::new(backup_tmp_path.clone());
+        copy_and_sync(path_ref, &backup_tmp_path)?;
+        fs::rename(&backup_tmp_path, &backup_target)?;
+        backup_tmp_guard.disarm();
+
+        // Read from a disposable copy so neither the live file nor the permanent backup is altered.
+        let read_copy_path = append_suffix(path_ref, &format!(".v2.read.{suffix}"));
+        let _read_copy_guard = TempFileGuard::new(read_copy_path.clone());
+        copy_and_sync(path_ref, &read_copy_path)?;
+
+        let staging_path = append_suffix(path_ref, &format!(".migrating.{suffix}"));
+        let mut staging_guard = TempFileGuard::new(staging_path.clone());
+
+        // Step 2: Open the isolated legacy v2 copy and extract all data.
         const LEGACY_MENU_TABLE: redb_legacy::TableDefinition<&str, &[u8]> =
             redb_legacy::TableDefinition::new("menu_items");
         const LEGACY_BILLS_TABLE: redb_legacy::TableDefinition<u64, &[u8]> =
@@ -155,7 +213,7 @@ impl Database {
         const LEGACY_META_TABLE: redb_legacy::TableDefinition<&str, u64> =
             redb_legacy::TableDefinition::new("metadata");
 
-        let legacy_db = redb_legacy::Database::open(path_ref)
+        let legacy_db = redb_legacy::Database::open(&read_copy_path)
             .map_err(|e| DbError::Migration(format!("Failed to open legacy v2 database: {e}")))?;
 
         let legacy_read_txn = legacy_db
@@ -204,16 +262,11 @@ impl Database {
             }
         }
 
-        // Release file handles by dropping transactions and database instance
+        // Release file handles before cleaning up the disposable read copy.
         drop(legacy_read_txn);
         drop(legacy_db);
 
-        // Step 2: Remove any stale staging file from previous attempts
-        if staging_path.exists() {
-            let _ = fs::remove_file(&staging_path);
-        }
-
-        // Step 3: Populate the new redb v4 staging file atomically
+        // Step 3: Populate and flush the new redb v4 staging file.
         {
             let v4_db = RedbDatabase::create(&staging_path)?;
             let write_txn = v4_db.begin_write()?;
@@ -235,19 +288,16 @@ impl Database {
             }
             write_txn.commit()?;
         }
+        File::open(&staging_path)?.sync_all()?;
 
-        // Step 4: Archive legacy database file to .v2.bak
-        if backup_path.exists() {
-            let _ = fs::remove_file(&backup_path);
-        }
-        fs::rename(path_ref, &backup_path)?;
-
-        // Step 5: Atomically swap staging database into active position
+        // Step 4: Atomically replace the active path with the staged v4 database in one rename,
+        // leaving zero window where the active database file does not exist.
         fs::rename(&staging_path, path_ref)?;
+        staging_guard.disarm();
 
         tracing::info!(
             path = %path_ref.display(),
-            backup = %backup_path.display(),
+            backup = %backup_target.display(),
             menu_count = menu_items.len(),
             bills_count = bills.len(),
             meta_count = metadata.len(),
@@ -257,18 +307,41 @@ impl Database {
         Ok(())
     }
 
+    fn next_available_bill_id(
+        meta_table: &redb::Table<&str, u64>,
+        bills_table: &redb::Table<u64, &[u8]>,
+    ) -> Result<u64, DbError> {
+        let meta_next = meta_table.get("next_bill_id")?.map(|v| v.value());
+        let max_existing = bills_table.last()?.map(|(k, _)| k.value());
+        let min_safe = match max_existing {
+            Some(max_id) => max_id
+                .checked_add(1)
+                .ok_or_else(|| DbError::Migration("Bill ID counter overflow".to_string()))?,
+            None => 101,
+        };
+        Ok(match meta_next {
+            Some(id) => id.max(min_safe),
+            None => min_safe,
+        })
+    }
+
     /// Initializes tables and seeds default items if menu is empty.
     fn init_tables_and_seeds(&self) -> Result<(), DbError> {
         let write_txn = self.db.begin_write()?;
         let is_menu_empty = {
             let menu_table = write_txn.open_table(MENU_TABLE)?;
             let mut meta_table = write_txn.open_table(META_TABLE)?;
-            let _bills_table = write_txn.open_table(BILLS_TABLE)?;
+            let bills_table = write_txn.open_table(BILLS_TABLE)?;
+            let _active_tables = write_txn.open_table(ACTIVE_TABLES_TABLE)?;
 
-            // Initialize next_bill_id counter if missing
-            if meta_table.get("next_bill_id")?.is_none() {
-                meta_table.insert("next_bill_id", 101u64)?;
-                tracing::info!("Initialized next_bill_id counter at 101");
+            let safe_next = Self::next_available_bill_id(&meta_table, &bills_table)?;
+            let current_meta = meta_table.get("next_bill_id")?.map(|v| v.value());
+            if current_meta != Some(safe_next) {
+                meta_table.insert("next_bill_id", safe_next)?;
+                tracing::info!(
+                    next_bill_id = safe_next,
+                    "Initialized/repaired next_bill_id counter"
+                );
             }
 
             menu_table.is_empty()?
@@ -489,11 +562,7 @@ impl Database {
         buffer.push_str("Item                            Qty                 Revenue\n");
         buffer.push_str("------------------------------------------------------------\n");
         for (name, qty, total) in report.top_items.iter().take(10) {
-            let item_display = if name.len() > 30 {
-                &name[..30]
-            } else {
-                name.as_str()
-            };
+            let item_display = truncate_chars(name, 30);
             buffer.push_str(&format!(
                 "{:<30} {:>3} {:>24}\n",
                 item_display,
@@ -520,7 +589,39 @@ impl Database {
         Ok(buffer)
     }
 
-    /// Atomically records a finalized bill into `redb` and exports a receipt file.
+    /// Persists or clears an active table's unsettled order in `redb`.
+    pub fn save_active_table(&self, table: &TableOrder) -> Result<(), DbError> {
+        let write_txn = self.db.begin_write()?;
+        {
+            let mut active_table = write_txn.open_table(ACTIVE_TABLES_TABLE)?;
+            if table.items.is_empty() && table.status == TableStatus::Vacant {
+                active_table.remove(table.id.as_str())?;
+            } else {
+                let serialized = serde_json::to_vec(table)?;
+                active_table.insert(table.id.as_str(), serialized.as_slice())?;
+            }
+        }
+        write_txn.commit()?;
+        Ok(())
+    }
+
+    /// Loads all persisted unsettled table orders from `redb`.
+    pub fn load_active_tables(&self) -> Result<Vec<TableOrder>, DbError> {
+        let read_txn = self.db.begin_read()?;
+        let Ok(table) = read_txn.open_table(ACTIVE_TABLES_TABLE) else {
+            return Ok(Vec::new());
+        };
+        let mut active = Vec::new();
+        for row in table.iter()? {
+            let (_key, val) = row?;
+            let order: TableOrder = serde_json::from_slice(val.value())?;
+            active.push(order);
+        }
+        Ok(active)
+    }
+
+    /// Atomically records a finalized bill into `redb`, clears any persisted active order
+    /// for `table_id`, and exports a receipt file.
     pub fn save_bill(
         &self,
         table_id: &str,
@@ -534,15 +635,19 @@ impl Database {
 
         {
             let mut meta_table = write_txn.open_table(META_TABLE)?;
-            let current_id = meta_table
-                .get("next_bill_id")?
-                .map(|val| val.value())
-                .unwrap_or(101);
-
-            bill_id = current_id;
-            meta_table.insert("next_bill_id", current_id + 1)?;
-
             let mut bills_table = write_txn.open_table(BILLS_TABLE)?;
+            bill_id = Self::next_available_bill_id(&meta_table, &bills_table)?;
+            if bills_table.get(bill_id)?.is_some() {
+                return Err(DbError::Migration(format!(
+                    "Refusing to overwrite existing bill #{bill_id}"
+                )));
+            }
+
+            let next_id = bill_id
+                .checked_add(1)
+                .ok_or_else(|| DbError::Migration("Bill ID counter overflow".to_string()))?;
+            meta_table.insert("next_bill_id", next_id)?;
+
             let record = BillRecord {
                 id: bill_id,
                 table_id: table_id.to_string(),
@@ -554,6 +659,9 @@ impl Database {
 
             let serialized = serde_json::to_vec(&record)?;
             bills_table.insert(bill_id, serialized.as_slice())?;
+
+            let mut active_tables = write_txn.open_table(ACTIVE_TABLES_TABLE)?;
+            active_tables.remove(table_id)?;
         }
 
         write_txn.commit()?;
@@ -631,11 +739,7 @@ impl Database {
             };
             buffer.push_str(&format!(
                 "{:<30} {:>3} {:>8} {:>12}\n",
-                if item_display.len() > 30 {
-                    &item_display[..30]
-                } else {
-                    &item_display
-                },
+                truncate_chars(&item_display, 30),
                 item.quantity,
                 format_paise(item.price_paise),
                 format_paise(item.line_total_paise())
@@ -711,11 +815,7 @@ impl Database {
             };
             buffer.push_str(&format!(
                 "{:<30} {:>3} {:>8} {:>12}\n",
-                if item_display.len() > 30 {
-                    &item_display[..30]
-                } else {
-                    &item_display
-                },
+                truncate_chars(&item_display, 30),
                 item.quantity,
                 format_paise(item.price_paise),
                 format_paise(item.line_total_paise())
@@ -889,5 +989,94 @@ mod tests {
             .iter()
             .any(|m| m.code == "888" && m.name == "Special Lassi"));
         assert!(dir.path().join("v2_db.redb.v2.bak").exists());
+    }
+
+    #[test]
+    fn test_unicode_item_exports_do_not_panic() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("unicode_export.redb");
+        let db = Database::open(&db_path).unwrap();
+
+        let items = vec![CartItem::new_custom(
+            "CUSTOM",
+            "स्पेशल मटन हांडी तड़का ₹180/kg 🍲🍲",
+            25000,
+            2,
+        )];
+        let summary = BillSummary::calculate(&items);
+        let bill = db
+            .save_bill("T1", &items, &summary, PaymentMethod::Cash)
+            .unwrap();
+
+        let dup = db.export_duplicate_receipt(&bill).unwrap();
+        assert!(dup.contains("Bill No: #101"));
+
+        let date_prefix = &bill.timestamp[..10];
+        let report = db.get_daily_report(date_prefix).unwrap();
+        let daily_txt = db.export_daily_report(&report).unwrap();
+        assert!(daily_txt.contains("DAILY CLOSURE / Z-REPORT"));
+    }
+
+    #[test]
+    fn test_missing_next_bill_id_recovers_above_existing_bills() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("bill_id_recovery.redb");
+        let db = Database::open(&db_path).unwrap();
+
+        let items = vec![CartItem::new_custom("CUSTOM", "Masala Chai", 2000, 1)];
+        let summary = BillSummary::calculate(&items);
+        let first = db
+            .save_bill("T1", &items, &summary, PaymentMethod::Cash)
+            .unwrap();
+        assert_eq!(first.id, 101);
+
+        // Simulate missing next_bill_id metadata while bill #101 exists
+        {
+            let write_txn = db.db.begin_write().unwrap();
+            {
+                let mut meta = write_txn.open_table(META_TABLE).unwrap();
+                meta.remove("next_bill_id").unwrap();
+            }
+            write_txn.commit().unwrap();
+        }
+        drop(db);
+
+        let reopened = Database::open(&db_path).unwrap();
+        let second = reopened
+            .save_bill("T2", &items, &summary, PaymentMethod::Upi)
+            .unwrap();
+        assert_eq!(second.id, 102);
+
+        let bills = reopened.get_recent_bills(10).unwrap();
+        assert_eq!(bills.len(), 2);
+        assert!(bills.iter().any(|b| b.id == 101));
+        assert!(bills.iter().any(|b| b.id == 102));
+    }
+
+    #[test]
+    fn test_v2_migration_preserves_existing_backup() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("prebak.redb");
+        let existing_bak = dir.path().join("prebak.redb.v2.bak");
+        fs::write(&existing_bak, b"older-backup-sentinel").unwrap();
+
+        {
+            let legacy_db = redb_legacy::Database::create(&db_path).unwrap();
+            let write_txn = legacy_db.begin_write().unwrap();
+            {
+                const LEGACY_MENU: redb_legacy::TableDefinition<&str, &[u8]> =
+                    redb_legacy::TableDefinition::new("menu_items");
+                let mut table = write_txn.open_table(LEGACY_MENU).unwrap();
+                let item = MenuItem::new("777", "Kheer", "Sides", 7000);
+                table
+                    .insert("777", serde_json::to_vec(&item).unwrap().as_slice())
+                    .unwrap();
+            }
+            write_txn.commit().unwrap();
+        }
+
+        let db = Database::open(&db_path).unwrap();
+        assert_eq!(fs::read(&existing_bak).unwrap(), b"older-backup-sentinel");
+        assert!(db.get_menu().unwrap().iter().any(|m| m.code == "777"));
     }
 }

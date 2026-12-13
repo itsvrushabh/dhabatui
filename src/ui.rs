@@ -1,5 +1,5 @@
 use crate::app::{ActivePane, App, InputMode, ToastType};
-use crate::models::{format_paise, format_paise_u64, TableStatus};
+use crate::models::{format_paise, format_paise_u64, truncate_chars, TableStatus};
 use ratatui::{
     layout::{Alignment, Constraint, Direction, Layout, Rect},
     style::{Color, Modifier, Style},
@@ -36,6 +36,7 @@ pub fn render(f: &mut Frame, app: &mut App) {
         InputMode::EditingPrice => render_edit_price_modal(f, app),
         InputMode::AddingCustomName => render_custom_name_modal(f, app),
         InputMode::AddingCustomPrice => render_custom_price_modal(f, app),
+        InputMode::ConfirmQuit => render_confirm_quit_modal(f, app),
         InputMode::Normal | InputMode::QuickCode | InputMode::SearchingMenu => {}
     }
 }
@@ -990,10 +991,7 @@ fn render_daily_report_modal(f: &mut Frame, app: &App) {
         for (name, qty, total) in report.top_items.iter().take(6) {
             lines.push(Line::from(vec![
                 Span::styled(
-                    format!(
-                        "  • {:<26}",
-                        if name.len() > 26 { &name[..26] } else { name }
-                    ),
+                    format!("  • {:<26}", truncate_chars(name, 26)),
                     Style::default().fg(Color::White),
                 ),
                 Span::styled(format!("x{:<4}", qty), Style::default().fg(Color::Yellow)),
@@ -1087,11 +1085,7 @@ fn render_history_modal(f: &mut Frame, app: &App) {
                 b.id,
                 b.table_id,
                 format_paise(b.summary.total_paise),
-                if b.timestamp.len() >= 16 {
-                    &b.timestamp[11..16]
-                } else {
-                    &b.timestamp
-                }
+                b.timestamp.get(11..16).unwrap_or(&b.timestamp)
             );
             ListItem::new(line).style(style)
         })
@@ -1140,11 +1134,7 @@ fn render_history_modal(f: &mut Frame, app: &App) {
         ];
 
         for item in &bill.items {
-            let name_short = if item.name.len() > 22 {
-                &item.name[..22]
-            } else {
-                &item.name
-            };
+            let name_short = truncate_chars(&item.name, 22);
             detail_lines.push(Line::from(vec![
                 Span::styled(
                     format!("{:<22} ", name_short),
@@ -1241,4 +1231,61 @@ fn render_history_modal(f: &mut Frame, app: &App) {
     ]);
     let guide_p = Paragraph::new(guide).alignment(Alignment::Center);
     f.render_widget(guide_p, chunks[1]);
+}
+
+fn render_confirm_quit_modal(f: &mut Frame, app: &App) {
+    let area = centered_rect(58, 28, f.area());
+    f.render_widget(Clear, area);
+
+    let active_tables = app.tables.iter().filter(|t| !t.items.is_empty()).count();
+    let total_items: u64 = app
+        .tables
+        .iter()
+        .flat_map(|t| &t.items)
+        .fold(0u64, |acc, it| acc + it.quantity as u64);
+
+    let text = vec![
+        Line::from(Span::styled(
+            format!("{active_tables} table(s) still have {total_items} unsettled item(s)."),
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
+        )),
+        Line::from(""),
+        Line::from(Span::styled(
+            "Open orders are saved in redb and will restore on restart.",
+            Style::default().fg(Color::DarkGray),
+        )),
+        Line::from(""),
+        Line::from(vec![
+            Span::styled(
+                "[y] / [Enter]",
+                Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+            ),
+            Span::raw(" Quit   "),
+            Span::styled(
+                "[n] / [Esc]",
+                Style::default()
+                    .fg(Color::Green)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::raw(" Stay"),
+        ]),
+    ];
+
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Double)
+        .border_style(Style::default().fg(Color::Yellow))
+        .title(Span::styled(
+            " Confirm Exit ",
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
+        ));
+
+    let paragraph = Paragraph::new(text)
+        .block(block)
+        .alignment(Alignment::Center);
+    f.render_widget(paragraph, area);
 }
