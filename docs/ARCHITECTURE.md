@@ -91,6 +91,7 @@ DhabaTUI uses **[redb](https://github.com/cberner/redb)** (version 2.x), an embe
 pub const MENU_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("menu_items");
 pub const BILLS_TABLE: TableDefinition<u64, &[u8]> = TableDefinition::new("bills");
 pub const META_TABLE: TableDefinition<&str, u64> = TableDefinition::new("metadata");
+pub const ACTIVE_TABLES_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("active_tables");
 ```
 
 | Table | Key Type | Value Type | Description |
@@ -98,13 +99,14 @@ pub const META_TABLE: TableDefinition<&str, u64> = TableDefinition::new("metadat
 | `menu_items` | `&str` (Dish Code, e.g. `"101"`) | `&[u8]` (JSON-serialized `MenuItem`) | Master catalog of dishes and default prices |
 | `bills` | `u64` (Sequential Bill ID) | `&[u8]` (JSON-serialized `BillRecord`) | Historical bill records with line items and timestamps |
 | `metadata` | `&str` (`"next_bill_id"`) | `u64` (Atomic incrementing sequence) | Counter for sequential invoice numbers |
+| `active_tables` | `&str` (Table ID, e.g. `"T1"`) | `&[u8]` (JSON-serialized `TableOrder`) | Unsettled in-progress orders persisted across restarts |
 
 ### Transactional Checkout Lifecycle
 When the cashier presses `p` to settle an order:
-1. A write transaction (`db.begin_write()`) opens `metadata` and `bills`.
-2. Reads `"next_bill_id"` (initialized to `101`).
-3. Commits the current `bill_id` and increments `"next_bill_id"`.
-4. Serializes the `BillRecord` and writes to the `bills` table.
+1. A write transaction (`db.begin_write()`) opens `metadata`, `bills`, and `active_tables`.
+2. Resolves `bill_id` via `next_available_bill_id` (bounded above existing `bills` keys, initialized to `101` when empty) and rejects collisions.
+3. Increments `"next_bill_id"` and writes the serialized `BillRecord` to the `bills` table.
+4. Removes the settled `table_id` entry from `active_tables`.
 5. Commits the transaction atomically (`write_txn.commit()`).
 6. Dispatches itemized text receipt generation to `receipt.txt` and `receipts/bill_<id>.txt`.
 

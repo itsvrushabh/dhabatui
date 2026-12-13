@@ -58,6 +58,8 @@ pub struct App {
     pub history_bills: Vec<BillRecord>,
     pub history_selected_idx: usize,
     pub config: AppConfig,
+    #[cfg(test)]
+    pub(crate) simulate_active_save_error: bool,
 }
 
 impl App {
@@ -88,16 +90,23 @@ impl App {
         }
         tables.push(TableOrder::new("Parcel", "Parcel / Takeaway"));
 
-        if let Ok(saved_tables) = db.load_active_tables() {
-            for saved in saved_tables {
-                if let Some(existing) = tables.iter_mut().find(|t| t.id == saved.id) {
-                    existing.status = saved.status;
-                    existing.items = saved.items;
-                    existing.opened_at = saved.opened_at;
-                } else if !saved.items.is_empty() {
-                    let insert_idx = tables.len().saturating_sub(1);
-                    tables.insert(insert_idx, saved);
+        let mut restore_error: Option<String> = None;
+        match db.load_active_tables() {
+            Ok(saved_tables) => {
+                for saved in saved_tables {
+                    if let Some(existing) = tables.iter_mut().find(|t| t.id == saved.id) {
+                        existing.status = saved.status;
+                        existing.items = saved.items;
+                        existing.opened_at = saved.opened_at;
+                    } else if !saved.items.is_empty() {
+                        let insert_idx = tables.len().saturating_sub(1);
+                        tables.insert(insert_idx, saved);
+                    }
                 }
+            }
+            Err(err) => {
+                tracing::error!(%err, "Failed to load persisted active table orders");
+                restore_error = Some(format!("Warning: failed to restore saved orders: {err}"));
             }
         }
 
@@ -135,6 +144,8 @@ impl App {
             history_bills: Vec::new(),
             history_selected_idx: 0,
             config: config.clone(),
+            #[cfg(test)]
+            simulate_active_save_error: false,
         };
 
         // Start LAN web server if enabled
@@ -151,6 +162,10 @@ impl App {
                     tracing::error!(%err, "Could not start LAN web server");
                 }
             }
+        }
+
+        if let Some(err_msg) = restore_error {
+            app.set_toast(err_msg, ToastType::Error);
         }
 
         Ok(app)
@@ -170,10 +185,25 @@ impl App {
         }
     }
 
-    fn persist_active_table(&self) {
+    fn save_table_to_db(&self, table: &TableOrder) -> Result<(), DbError> {
+        #[cfg(test)]
+        if self.simulate_active_save_error {
+            return Err(DbError::Io(std::io::Error::other(
+                "simulated persistence failure",
+            )));
+        }
+        self.db.save_active_table(table)
+    }
+
+    fn persist_active_table(&mut self) {
         if let Some(table) = self.tables.get(self.active_table_idx) {
-            if let Err(err) = self.db.save_active_table(table) {
+            if let Err(err) = self.save_table_to_db(table) {
+                let label = table.label.clone();
                 tracing::error!(table_id = %table.id, %err, "Failed to persist active table order");
+                self.set_toast(
+                    format!("Warning: failed to save {label} order: {err}"),
+                    ToastType::Error,
+                );
             }
         }
     }
@@ -193,8 +223,14 @@ impl App {
     pub fn confirm_quit(&mut self) {
         for table in &self.tables {
             if !table.items.is_empty() {
-                if let Err(err) = self.db.save_active_table(table) {
+                if let Err(err) = self.save_table_to_db(table) {
+                    let label = table.label.clone();
                     tracing::error!(table_id = %table.id, %err, "Failed to persist active table before exit");
+                    self.set_toast(
+                        format!("Failed to save {label} before exit: {err}"),
+                        ToastType::Error,
+                    );
+                    return;
                 }
             }
         }
@@ -1110,8 +1146,10 @@ mod tests {
             assert!(app.should_quit);
             app.should_quit = false;
 
-            // Active order triggers ConfirmQuit
+            // Active order on T1 and T2 triggers ConfirmQuit
             assert!(app.add_item_by_code("101"));
+            app.next_table();
+            assert!(app.add_item_by_code("201"));
             app.request_quit();
             assert!(!app.should_quit);
             assert_eq!(app.input_mode, InputMode::ConfirmQuit);
@@ -1124,22 +1162,49 @@ mod tests {
             assert!(app.should_quit);
         }
 
-        // Reopen DB and verify active order is restored, then cleared on settle
+        // Reopen DB and verify active orders on T1 and T2 are restored, then cleared on settle
         {
             let db = Database::open(&db_path).unwrap();
             let mut app = App::with_config(db, cfg.clone()).unwrap();
             assert_eq!(app.active_table().items.len(), 1);
             assert_eq!(app.active_table().items[0].code, "101");
             assert_eq!(app.active_table().status, TableStatus::Ordering);
+            assert_eq!(app.tables[1].items.len(), 1);
+            assert_eq!(app.tables[1].items[0].code, "201");
 
             let _ = app.settle_and_print(PaymentMethod::Cash).unwrap().unwrap();
             assert!(app.active_table().items.is_empty());
         }
 
-        // Reopen again after settle: table must stay vacant
+        // Reopen again after settle: T1 stays vacant, T2 keeps its unsettled order
         let db = Database::open(&db_path).unwrap();
         let app = App::with_config(db, cfg).unwrap();
         assert!(app.active_table().items.is_empty());
         assert_eq!(app.active_table().status, TableStatus::Vacant);
+        assert_eq!(app.tables[1].items.len(), 1);
+        assert_eq!(app.tables[1].items[0].code, "201");
+    }
+
+    #[test]
+    fn test_confirm_quit_aborts_on_persistence_failure() {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("quit_abort.redb");
+        let db = Database::open(&db_path).unwrap();
+
+        let mut cfg = AppConfig::default();
+        cfg.web.enabled = false;
+
+        let mut app = App::with_config(db, cfg).unwrap();
+        assert!(app.add_item_by_code("101"));
+        app.request_quit();
+        assert_eq!(app.input_mode, InputMode::ConfirmQuit);
+
+        app.simulate_active_save_error = true;
+        app.confirm_quit();
+
+        assert!(!app.should_quit);
+        assert_eq!(app.input_mode, InputMode::ConfirmQuit);
+        let (_, _, toast_type) = app.toast.as_ref().unwrap();
+        assert_eq!(*toast_type, ToastType::Error);
     }
 }

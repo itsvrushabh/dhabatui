@@ -55,9 +55,33 @@ fn append_suffix(path: &Path, suffix: &str) -> PathBuf {
 }
 
 fn copy_and_sync(src: &Path, dst: &Path) -> Result<(), std::io::Error> {
-    fs::copy(src, dst)?;
-    let file = File::open(dst)?;
-    file.sync_all()
+    let mut reader = File::open(src)?;
+    let expected_len = reader.metadata()?.len();
+    let mut writer = File::create(dst)?;
+    let copied = std::io::copy(&mut reader, &mut writer)?;
+    if copied != expected_len {
+        return Err(std::io::Error::other(format!(
+            "Copied byte count mismatch for {}: expected {expected_len}, wrote {copied}",
+            dst.display()
+        )));
+    }
+    writer.sync_all()
+}
+
+fn sync_parent_dir(path: &Path) -> Result<(), std::io::Error> {
+    #[cfg(unix)]
+    {
+        let parent = match path.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p,
+            _ => Path::new("."),
+        };
+        File::open(parent)?.sync_all()?;
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+    }
+    Ok(())
 }
 
 #[derive(Error, Debug)]
@@ -80,6 +104,8 @@ pub enum DbError {
     Commit(#[from] Box<redb::CommitError>),
     #[error("Database migration error: {0}")]
     Migration(String),
+    #[error("Database integrity error: {0}")]
+    Integrity(String),
 }
 
 impl From<redb::Error> for DbError {
@@ -176,7 +202,7 @@ impl Database {
     /// - `bills`: all historical settled invoices
     /// - `metadata`: the sequential bill numbering counter (`next_bill_id`)
     ///
-    /// A verified copy is written to `<path>.v2.bak` (preserving any prior backup)
+    /// A length-verified copy is written to `<path>.v2.bak` (preserving any prior backup)
     /// before reading, and the active path is replaced atomically in one rename.
     pub fn migrate_v2_to_v4<P: AsRef<Path>>(path: P) -> Result<(), DbError> {
         let path_ref = path.as_ref();
@@ -195,6 +221,7 @@ impl Database {
         let mut backup_tmp_guard = TempFileGuard::new(backup_tmp_path.clone());
         copy_and_sync(path_ref, &backup_tmp_path)?;
         fs::rename(&backup_tmp_path, &backup_target)?;
+        sync_parent_dir(&backup_target)?;
         backup_tmp_guard.disarm();
 
         // Read from a disposable copy so neither the live file nor the permanent backup is altered.
@@ -288,11 +315,16 @@ impl Database {
             }
             write_txn.commit()?;
         }
-        File::open(&staging_path)?.sync_all()?;
+        fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&staging_path)?
+            .sync_all()?;
 
         // Step 4: Atomically replace the active path with the staged v4 database in one rename,
         // leaving zero window where the active database file does not exist.
         fs::rename(&staging_path, path_ref)?;
+        sync_parent_dir(path_ref)?;
         staging_guard.disarm();
 
         tracing::info!(
@@ -316,7 +348,7 @@ impl Database {
         let min_safe = match max_existing {
             Some(max_id) => max_id
                 .checked_add(1)
-                .ok_or_else(|| DbError::Migration("Bill ID counter overflow".to_string()))?,
+                .ok_or_else(|| DbError::Integrity("Bill ID counter overflow".to_string()))?,
             None => 101,
         };
         Ok(match meta_next {
@@ -605,17 +637,27 @@ impl Database {
         Ok(())
     }
 
-    /// Loads all persisted unsettled table orders from `redb`.
+    /// Loads all persisted unsettled table orders from `redb`, skipping any corrupted rows.
     pub fn load_active_tables(&self) -> Result<Vec<TableOrder>, DbError> {
         let read_txn = self.db.begin_read()?;
-        let Ok(table) = read_txn.open_table(ACTIVE_TABLES_TABLE) else {
-            return Ok(Vec::new());
+        let table = match read_txn.open_table(ACTIVE_TABLES_TABLE) {
+            Ok(table) => table,
+            Err(redb::TableError::TableDoesNotExist(_)) => return Ok(Vec::new()),
+            Err(err) => return Err(err.into()),
         };
         let mut active = Vec::new();
         for row in table.iter()? {
-            let (_key, val) = row?;
-            let order: TableOrder = serde_json::from_slice(val.value())?;
-            active.push(order);
+            let (key, val) = row?;
+            match serde_json::from_slice::<TableOrder>(val.value()) {
+                Ok(order) => active.push(order),
+                Err(err) => {
+                    tracing::error!(
+                        table_id = key.value(),
+                        %err,
+                        "Skipping corrupted active table record during restore"
+                    );
+                }
+            }
         }
         Ok(active)
     }
@@ -638,14 +680,14 @@ impl Database {
             let mut bills_table = write_txn.open_table(BILLS_TABLE)?;
             bill_id = Self::next_available_bill_id(&meta_table, &bills_table)?;
             if bills_table.get(bill_id)?.is_some() {
-                return Err(DbError::Migration(format!(
+                return Err(DbError::Integrity(format!(
                     "Refusing to overwrite existing bill #{bill_id}"
                 )));
             }
 
             let next_id = bill_id
                 .checked_add(1)
-                .ok_or_else(|| DbError::Migration("Bill ID counter overflow".to_string()))?;
+                .ok_or_else(|| DbError::Integrity("Bill ID counter overflow".to_string()))?;
             meta_table.insert("next_bill_id", next_id)?;
 
             let record = BillRecord {
@@ -947,7 +989,7 @@ mod tests {
         let bill = db
             .save_bill("T1", &items, &summary, PaymentMethod::Cash)
             .unwrap();
-        let date_prefix = &bill.timestamp[..10];
+        let date_prefix = bill.timestamp.get(..10).unwrap();
 
         let report = db.get_daily_report(date_prefix).unwrap();
         assert_eq!(report.total_bills, 1);
@@ -1011,7 +1053,7 @@ mod tests {
         let dup = db.export_duplicate_receipt(&bill).unwrap();
         assert!(dup.contains("Bill No: #101"));
 
-        let date_prefix = &bill.timestamp[..10];
+        let date_prefix = bill.timestamp.get(..10).unwrap();
         let report = db.get_daily_report(date_prefix).unwrap();
         let daily_txt = db.export_daily_report(&report).unwrap();
         assert!(daily_txt.contains("DAILY CLOSURE / Z-REPORT"));
@@ -1078,5 +1120,70 @@ mod tests {
         let db = Database::open(&db_path).unwrap();
         assert_eq!(fs::read(&existing_bak).unwrap(), b"older-backup-sentinel");
         assert!(db.get_menu().unwrap().iter().any(|m| m.code == "777"));
+
+        let suffixed_backups: Vec<PathBuf> = fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(|e| e.ok().map(|entry| entry.path()))
+            .filter(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with("prebak.redb.v2.bak."))
+            })
+            .collect();
+        assert_eq!(suffixed_backups.len(), 1);
+        assert!(fs::metadata(&suffixed_backups[0]).unwrap().len() > 0);
+    }
+
+    #[test]
+    fn test_load_active_tables_skips_corrupted_row() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("corrupt_active.redb");
+        let db = Database::open(&db_path).unwrap();
+
+        let mut valid_order = TableOrder::new("T2", "Table 2");
+        valid_order.status = TableStatus::Ordering;
+        valid_order
+            .items
+            .push(CartItem::new_custom("CUSTOM", "Chai", 2000, 1));
+        db.save_active_table(&valid_order).unwrap();
+
+        {
+            let write_txn = db.db.begin_write().unwrap();
+            {
+                let mut table = write_txn.open_table(ACTIVE_TABLES_TABLE).unwrap();
+                table.insert("T1", b"{not-valid-json".as_slice()).unwrap();
+            }
+            write_txn.commit().unwrap();
+        }
+
+        let loaded = db.load_active_tables().unwrap();
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].id, "T2");
+        assert_eq!(loaded[0].items.len(), 1);
+    }
+
+    #[test]
+    fn test_save_bill_clears_active_table_custom_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("clear_custom_active.redb");
+        let db = Database::open(&db_path).unwrap();
+
+        let mut custom_table = TableOrder::new("Garden 1", "Garden 1");
+        custom_table.status = TableStatus::Ordering;
+        custom_table
+            .items
+            .push(CartItem::new_custom("CUSTOM", "Lassi", 6000, 1));
+        db.save_active_table(&custom_table).unwrap();
+        assert_eq!(db.load_active_tables().unwrap().len(), 1);
+
+        let summary = BillSummary::calculate(&custom_table.items);
+        db.save_bill(
+            "Garden 1",
+            &custom_table.items,
+            &summary,
+            PaymentMethod::Cash,
+        )
+        .unwrap();
+        assert!(db.load_active_tables().unwrap().is_empty());
     }
 }
